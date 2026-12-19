@@ -1,49 +1,78 @@
-# Проектное задание второго спринта
+# A file-backed job scheduler in Python
 
-Спроектировать и реализовать планировщик задач для выполнения поступающих задач.
+This project explores what happens between submitting a Python function and deciding that its work is complete. A `Job` describes a callable, its inputs, its dependencies and the conditions for running it. A `Scheduler` assigns an ID, saves the job on disk and decides which queued jobs to try on each pass.
 
-## Описание задания
+The distinction matters when a task has to wait. A job scheduled for tomorrow occupies an active slot today. A failed job frees its slot once the scheduler has processed the result. A job on the overflow list waits until a slot opens.
 
-**1. Описать реализацию класса `Scheduler`.**
+## Run a small example
 
-Условия и требования:
-- Планировщик одновременно может выполнять до 10 задач (дефолтное значение, может быть изменено).
-- Возможность добавить задачу в планировщик и запустить её в рамках ограничений планировщика и настроек, указанных в задаче.
-- При штатном завершение работы планировщик сохраняет статус выполняемых и ожидающих задач.
-- После рестарта восстанавливается последнее состояние и задачи продолжают выполняться.
+Use **Python 3.10 or later on Linux**. Python 3.10 or 3.11 on Linux with the `fork` multiprocessing start method is the most straightforward environment for the background demo. The runtime uses only the standard library. On native Windows, importing [job.py](job.py) fails because it installs a `SIGALRM` handler. Use a Linux environment such as WSL.
 
-**2. Описать реализацию класса `Job`.**
+Start in a fresh, writable checkout. The following example makes no network requests and runs one scheduled job synchronously. Save it as `demo.py` beside [scheduler.py](scheduler.py) and run `python demo.py`.
 
-Условия и требования:
-- У задачи может быть указана длительность выполнения (опциональный параметр). Если параметр указан, то задача прекращает выполняться, если время выполнения превысило указанный параметр.
-- У задачи может быть указано время запуска (опциональный параметр). Если параметр указан, то задача стартует в указанный временный период.
-- У задачи может быть указан параметр количества рестартов (опциональный параметр). Если в ходе выполнения задачи произошёл сбой или задачи-зависимости не были выполнены, то задача будет перезапущена указанное количество раз. Если параметр не указан, то количество рестартов равно 0.
-- У задачи может быть указаны зависимости — задача или задачи, от которых зависит её выполнение (опциональный параметр). Если параметр указан, то задача не может стартовать до момента, пока не будут завершены задачи-зависимости.
+```python
+from job import Job
+from scheduler import Scheduler
 
 
-**3. Проверить работу планировщика на различных задачах.**
+def subtotal(items):
+    return sum(items)
 
-Условия и требования:
-- работа с файловой системой: создание, удаление, изменение директорий и файлов;
-- работа с файлами: создание, чтение, запись;
-- работа с сетью: обработка ссылок (GET-запросы) и анализ полученного результата;
-- описать конвеер выполнения основной задачи минимум из 3 задач, зависящих друг от друга и выполняющихся последовательно друг за другом.
 
-## Требования к решению
+def add_shipping(amount, shipping):
+    return amount + shipping
 
-1. Используйте корутины и генераторы при решении. Использование потоков и процессов не запрещено.
-2. Используйте встроенные библиотеки и модули языка.
-3. Используйте концепции ООП.
-4. Используйте аннотацию типов. 
-5. Логируйте результаты действий. 
-6. Покройте написанный код тестами. 
-7. Предусмотрите обработку исключительных ситуаций. 
-8. Приведите стиль кода в соответствие pep8, flake8, mypy.
 
-## Рекомендации к решению
+if __name__ == "__main__":
+    prices = Job(subtotal, args=[[12, 8]], return_arg="amount")
+    total = Job(add_shipping, kwargs={"shipping": 3}, dependencies=[prices])
+    scheduler = Scheduler(pool_size=2)
+    scheduler.schedule(total)
+    print(scheduler.run(total.uid))
+```
 
-1. Для хранения статуса задач или планировщика используйте `.lock`-файлы и иные текстовые форматы — например, `txt` или `json`.
-2. Организуйте структуру хранения задач и/или их зависимостей в рамках отдельных директорий с определенным наименованием, используя `uid` или кастомный шаблон. Использование ссылок (`symlink`) не запрещено.
-3. Сигнатура описания классов может быть изменена под ваше усмотрение. Создавать дополнительные классы не запрещено.
-4. Используйте примитивы синхронизации, например, [Timer](https://docs.python.org/3/library/threading.html#timer-objects) или [Condition](https://docs.python.org/3/library/threading.html#condition-objects).
-5. По возможности, решение должно полностью строиться на использовании корутин.
+Expected output is `(23, 1)`. The dependency returns 20. Its `return_arg` puts that value in the keyword argument `amount` for the next function. The scheduler removes the completed job file. Keep functions at module scope so `pickle` can locate them.
+
+## Job execution rules
+
+| Input | Effect |
+| --- | --- |
+| `func`, `args`, `kwargs` | Call the function with positional and keyword arguments. |
+| `start_at` | A local timestamp such as `20-12-2099 15:10:00`. The job waits until the current time is later than that timestamp. An empty string allows an immediate run. |
+| `tries` | Total attempts, including the first. The default is one. Retries have no delay between them. |
+| `max_working_time` | Alarm in whole seconds for an attempt. Zero disables the timer. The process has one alarm, so a nested job can reset its parent's timer. |
+| `dependencies` | Run the listed jobs in order before the main callable. Retrying the parent can repeat their side effects. |
+| `return_arg` | Pass a dependency's result to the next step under this keyword. Only the latest named result moves forward. |
+
+`Job.run()` returns `(value, 1)` for success, `(None, 0)` for a future start and `None` after unsuccessful attempts. Thus a function that returns nothing can still succeed with `(None, 1)`. A dependency that cannot run yet follows the parent's retry path and can exhaust its attempts.
+
+## How the queue moves
+
+[Scheduler.schedule](scheduler.py) writes a UUID-named pickle under `tasks/`. It also appends a row to one of two semicolon-delimited files. Rows contain the ID, start time, function name, dependency IDs and status.
+
+| File | Role |
+| --- | --- |
+| `statuses.txt` | Active jobs, including those waiting for their start time |
+| `waiting_tasks.txt` | Overflow jobs in arrival order |
+| `tasks.log` | Per-function results, timeouts and exceptions |
+| `scheduler.log` | Enqueue, execution and shutdown events |
+
+`start()` launches one child process. Two generators coordinate the pass over active rows and the loading of each job. **`pool_size` limits active records, not parallel workers.** The child executes callables sequentially. Once a job finishes or fails, the scheduler removes its file and promotes the first overflow entry. `stop()` sends a queue signal and waits up to ten seconds for the child. An in-progress pass can continue.
+
+## Exercise the project
+
+```sh
+python -m unittest -v tests
+python main.py
+```
+
+[tests.py](tests.py) covers delayed execution, timeouts, retries, dependencies, task files, running the scheduler and running one UUID. [main.py](main.py) also exercises stop and restart, a deliberately failing task and a slow function. It fetches sample users from JSONPlaceholder and manipulates files under `example_data/`. Run it in a disposable checkout because the filesystem example removes files in that directory.
+
+## Current limitations
+
+- Load only trusted task files. Deserializing a pickle can execute Python code. Keep the queue directory private to the local demonstration.
+- File updates have no locking or atomic transaction across the pickle and status files. A restart can leave stale entries, and a new scheduler initializes its active count to zero.
+- The background loop polls continuously. A future job can occupy a slot and consume CPU. The stop queue is shared at class level, so separate schedulers can interfere.
+- A practical next iteration would rebuild state on startup, sleep until the next due job, and distinguish retries that are safe to repeat from actions such as writing a file.
+
+[Original Sprint 2 assignment in Russian](https://github.com/TimurKalinskov/async-python-sprint-2/blob/2297ee56fed2a67782b52e81c040f4fee40a080b/README.md)
